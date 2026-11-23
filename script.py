@@ -259,6 +259,8 @@ class MetricsHandler(BaseHTTPRequestHandler):
         # Avance des index émis sur la grille TAI (bobimxl.index_report, grid_ms en ms signées, positif =
         # futur) : seul témoin d'une sortie écrite dans le futur, la cadence restant parfaite.
         payload["index_ahead"] = bobimxl.index_report()
+        if _DW is not None:
+            payload["deadline"] = _DW.report()       # cf. DEADLINE WITNESS
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -1143,6 +1145,12 @@ def _next_field(r, last_idx):
         return None
     return r.get(want, timeout_ns=2_000_000) or r.get_latest()
 
+# DEADLINE WITNESS (P1, 2026-11-23): input-driven, so the output of a grain is due one period
+# after its input is complete (start of cycle; in slice mode, arrival of the last awaited slice).
+# Later than that the next grain waits. A jump of the input index = slots never produced.
+_DW_OK = hasattr(bobimxl, "DeadlineWitness")
+_DW = None
+
 frame_index = 0
 last_in_idx = -1
 start       = time.time()
@@ -1211,6 +1219,9 @@ while True:
         last_in_idx = -1
         frame_index = 0
         start = time.time(); next_t = start; last_black = start
+        _dw_period_ns = int(1e9 * cur_lyt["fps_den"] / max(1, cur_lyt["fps_num"]))
+        if _DW_OK:
+            _DW = bobimxl.DeadlineWitness(_dw_period_ns / 1e9, clock=time.perf_counter_ns)
         # Trame noire de repli CACHÉE : calculée UNE fois au changement de format.
         empty_frame = (b"\x10" * cur_lyt["y_sz"] +
                        b"\x80" * (2 * cur_lyt["uv_sz"]))
@@ -1264,6 +1275,8 @@ while True:
         idx_in = got[0]
         if idx_in == last_in_idx:
             time.sleep(0.002); continue
+        if _DW is not None and last_in_idx >= 0 and idx_in > last_in_idx + 1:
+            _DW.skipped(idx_in - last_in_idx - 1)
         last_in_idx = idx_in; last_black = time.time()
     else:
         now  = time.time()
@@ -1275,6 +1288,7 @@ while True:
         params = dict(state["params"])
 
     ts_cycle_start = time.time_ns()   # base own_latency
+    _dw_ready = time.perf_counter_ns()   # input complete (moved later by slice waits)
     wait_ns = 0   # cumul des ATTENTES get_slice (mode tranche) — EXCLUES de own_latency_ms
     if slice_on and got is not None:
         # ─── MODE TRANCHE : correction BANDE PAR BANDE, écrite en zéro-copie dans le grain ───
@@ -1321,6 +1335,7 @@ while True:
                     g = (r.get_slice(idx_in, j, timeout_ns=max(1, left))
                          if left > 0 else None)
                     wait_ns += time.monotonic_ns() - _w0
+                    _dw_ready = time.perf_counter_ns()
                     if g is not None:
                         valid = max(j, int(g[1].validSlices or j))
                     else:
@@ -1384,6 +1399,8 @@ while True:
         bobimxl.blit(vw_o, np.frombuffer(out_yuv, dtype=np.uint8))
         writer.commit(gi_o)
     ts_out = time.time_ns()
+    if _DW is not None and got is not None:
+        _DW.done(_dw_ready + _dw_period_ns)
     # own = traitement PROPRE (correction) SANS les attentes get_slice (suivi du fil ≈ période
     # de trame en mode tranche) — même contrat que pyramide/udc : l'orchestrateur y lit la
     # SATURATION du nœud, pas le suivi.
